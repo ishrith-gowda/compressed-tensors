@@ -29,6 +29,7 @@ from compressed_tensors.registry import RegistryMixin
 __all__ = [
     "QuantizationBackend",
     "EagerQuantizationBackend",
+    "TorchCompileQuantizationBackend",
     "get_quantization_backend",
     "set_quantization_backend",
 ]
@@ -155,6 +156,61 @@ class EagerQuantizationBackend(QuantizationBackend):
             dequant = dequant - zero_point.to(scale.dtype)
 
         return dequant * scale
+
+
+@QuantizationBackend.register(name="torch-compile")
+class TorchCompileQuantizationBackend(QuantizationBackend):
+    """``torch.compile`` backed backend.
+
+    Fuses the elementwise QDQ chain (divide/add/round/subtract/multiply) into
+    fewer kernels. Most beneficial on CUDA, where the per call kernel launch
+    overhead of the eager path dominates for the many small groups processed
+    during calibration (see #766). Numerically matches eager to floating point
+    tolerance; not selected by default. The compiled callables are cached and
+    built lazily on first use.
+    """
+
+    _compiled: dict = {}
+
+    @staticmethod
+    def is_available(x: torch.Tensor, args: QuantizationArgs) -> bool:
+        # torch.compile fusion pays off on CUDA; on CPU the compile/dispatch
+        # overhead typically outweighs the savings for these small ops.
+        return x is not None and x.is_cuda
+
+    @classmethod
+    def _compiled_op(cls, op_name: str):
+        fn = cls._compiled.get(op_name)
+        if fn is None:
+            fn = torch.compile(
+                getattr(EagerQuantizationBackend, op_name),
+                dynamic=True,
+                fullgraph=False,
+            )
+            cls._compiled[op_name] = fn
+        return fn
+
+    @staticmethod
+    def quantize(
+        x, scale, zero_point, q_min, q_max, args, dtype=None, global_scale=None
+    ):
+        return TorchCompileQuantizationBackend._compiled_op("quantize")(
+            x, scale, zero_point, q_min, q_max, args, dtype, global_scale
+        )
+
+    @staticmethod
+    def dequantize(x_q, scale, zero_point=None, global_scale=None):
+        return TorchCompileQuantizationBackend._compiled_op("dequantize")(
+            x_q, scale, zero_point, global_scale
+        )
+
+    @staticmethod
+    def quantize_dequantize(
+        x, scale, zero_point, q_min, q_max, args, global_scale=None
+    ):
+        return TorchCompileQuantizationBackend._compiled_op("quantize_dequantize")(
+            x, scale, zero_point, q_min, q_max, args, global_scale
+        )
 
 
 def set_quantization_backend(name: str) -> None:

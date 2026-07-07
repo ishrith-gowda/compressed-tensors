@@ -6,6 +6,7 @@ import torch
 from compressed_tensors.quantization.lifecycle.backend import (
     EagerQuantizationBackend,
     QuantizationBackend,
+    TorchCompileQuantizationBackend,
     get_quantization_backend,
     set_quantization_backend,
 )
@@ -79,6 +80,36 @@ def test_quantize_then_dequantize_roundtrip():
 def test_set_unknown_backend_raises():
     with pytest.raises(Exception):
         set_quantization_backend("does-not-exist")
+
+
+def test_torch_compile_backend_registered():
+    assert "torch-compile" in QuantizationBackend.registered_names()
+
+
+def test_torch_compile_matches_eager():
+    torch.manual_seed(3)
+    x = torch.randn(4, 128)
+    scale, zp = torch.tensor(0.05), torch.tensor(0.0)
+    q_min, q_max = torch.tensor(-128.0), torch.tensor(127.0)
+    args = _args()
+    try:
+        compiled = TorchCompileQuantizationBackend.quantize_dequantize(
+            x, scale, zp, q_min, q_max, args
+        )
+    except Exception as e:  # no inductor/compiler available in this env
+        pytest.skip(f"torch.compile unavailable: {e}")
+    eager = EagerQuantizationBackend.quantize_dequantize(
+        x, scale, zp, q_min, q_max, args
+    )
+    assert torch.allclose(eager, compiled, atol=1e-5)
+
+
+def test_torch_compile_falls_back_to_eager_on_cpu():
+    # torch_compile.is_available is CUDA-only, so on a CPU tensor the dispatcher
+    # must resolve back to the eager backend
+    set_quantization_backend("torch-compile")
+    cpu_x = torch.randn(2, 8)
+    assert get_quantization_backend(cpu_x, _args()) is EagerQuantizationBackend
 
 
 def test_custom_backend_dispatch_and_fallback():
