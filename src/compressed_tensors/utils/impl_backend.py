@@ -60,15 +60,22 @@ class ImplBackend:
             the same positional and keyword arguments as the dispatch wrapper, so
             requirements can inspect actual inputs (e.g. `lambda x: x.is_cuda`)
         :param priority: lower values are tried first (higher priority).
-            Set to ``"disable"`` to skip registration entirely, treating
-            the backend as if it were never registered.
+            Set to ``"disable"`` to keep the backend out of dispatch. The
+            function is still recorded in the name registry, so it remains
+            reachable through :meth:`call` for testing.
         """
 
         def decorator(backend_fn: Callable) -> Callable:
+            # Record the name before the "disable" check. `call` resolves
+            # through `_fn_registry`, and the class docstring documents it as
+            # the way to exercise a backend in isolation, so a disabled
+            # backend must stay reachable there even though dispatch skips it.
+            # Registering unconditionally also keeps the uniqueness guarantee
+            # from silently lapsing for disabled names.
+            cls._add_to_registery(backend_fn)
+
             if priority == "disable":
                 return backend_fn
-
-            cls._add_to_registery(backend_fn)
 
             if name not in cls._backends:
                 cls._backends[name] = []

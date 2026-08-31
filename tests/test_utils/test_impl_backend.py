@@ -98,15 +98,9 @@ def test_entrypoint_falls_back_when_no_requirement_holds():
     assert op(torch.empty(0)) == "fallback"
 
 
-def test_disabled_backend_is_neither_dispatched_nor_resolvable():
-    """Characterizes current behavior: `priority="disable"` returns before the
-    name reaches `_fn_registry`, so a disabled backend is skipped by dispatch
-    (intended) but is *also* unreachable through `ImplBackend.call`, which the
-    class docstring documents as the way to exercise a backend in isolation.
-
-    The practical effect is that `_quantize_triton` cannot currently be called
-    at all, so the Triton quantization kernel has no reachable test path.
-    """
+def test_disabled_backend_is_skipped_by_dispatch_but_stays_callable():
+    """`priority="disable"` takes a backend out of dispatch without taking away
+    the ability to exercise it, which is what `call` is documented for."""
 
     @ImplBackend.register("op", lambda x: True, "disable")
     def op_disabled(x):
@@ -118,8 +112,22 @@ def test_disabled_backend_is_neither_dispatched_nor_resolvable():
 
     assert op(torch.empty(0)) == "fallback"
     assert "op" not in ImplBackend._backends
-    with pytest.raises(KeyError, match="op_disabled"):
-        ImplBackend.call("op_disabled", torch.empty(0))
+    assert ImplBackend.call("op_disabled", torch.empty(0)) == "backend"
+
+
+def test_disabled_backend_still_participates_in_name_uniqueness():
+    """A disabled name is still taken, so re-using it fails loudly now rather
+    than at the moment the backend is re-enabled."""
+
+    @ImplBackend.register("op_a", lambda x: True, "disable")
+    def duplicate(x):
+        return "a"
+
+    with pytest.raises(ValueError, match="already"):
+
+        @ImplBackend.register("op_b", lambda x: True, 0)
+        def duplicate(x):  # noqa: F811
+            return "b"
 
 
 def test_call_invokes_a_backend_regardless_of_its_requirement():
