@@ -13,9 +13,12 @@ import gc
 import time
 import torch
 
-from compressed_tensors.quantization.lifecycle.forward_helpers import (
+# _quantize is imported for its registration side effect and invoked below by
+# name via ImplBackend.call; _quantize_triton is called directly
+from compressed_tensors.quantization.lifecycle.forward_helpers import (  # noqa: F401
+    _is_fp8_supported,
     _quantize,
-    adapt_scale_and_zp_for_triton,
+    _quantize_triton,
 )
 from compressed_tensors.quantization.quant_args import (
     QuantizationArgs,
@@ -23,6 +26,7 @@ from compressed_tensors.quantization.quant_args import (
     QuantizationStrategy,
 )
 from compressed_tensors.quantization.utils.helpers import calculate_range
+from compressed_tensors.utils.impl_backend import ImplBackend
 
 SIZE = 4096 * 4096  # ~16.7M elements
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -47,27 +51,27 @@ def create_test_data(rows, cols, quant_type, num_bits, target_device):
 
 
 def pytorch_quantize_cuda(x, scale, zero_point, q_min, q_max, args):
-    """PyTorch reference implementation on CUDA (no Triton)."""
-    from compressed_tensors.quantization.quant_args import round_to_quantized_type_args
-    scaled = x / scale
-    if zero_point is not None:
-        scaled = scaled + zero_point.to(x.dtype)
-    return round_to_quantized_type_args(tensor=scaled, args=args, min=q_min, max=q_max)
-
-
-def triton_quantize_cuda(x, scale, zero_point, q_min, q_max, args):
-    """Triton kernel wrapper that adapts scale/zp and enables Triton."""
-    num_rows = x.shape[0]
-    scale_adapted, zp_adapted = adapt_scale_and_zp_for_triton(scale, zero_point, num_rows)
-    return _quantize(
+    """Eager PyTorch implementation, called directly by registered name."""
+    return ImplBackend.call(
+        "_quantize",
         x=x,
-        scale=scale_adapted,
-        zero_point=zp_adapted,
+        scale=scale,
+        zero_point=zero_point,
         q_min=q_min,
         q_max=q_max,
         args=args,
-        do_triton=True,
     )
+
+
+def triton_quantize_cuda(x, scale, zero_point, q_min, q_max, args):
+    """Triton kernel, called directly.
+
+    Invoked as a plain function rather than through `ImplBackend.call`, because
+    `register(..., priority="disable")` returns before the name is added to the
+    registry, so "_quantize_triton" is not resolvable while it is disabled.
+    Scale and zero point adaptation happens inside `_quantize_triton`.
+    """
+    return _quantize_triton(x, scale, zero_point, q_min, q_max, args)
 
 
 def benchmark_cuda(func, x, scale, zero_point, q_min, q_max, args, name, warmup=False):
@@ -224,7 +228,21 @@ def main():
 
     results = []
 
+    # `_quantize_triton` is called directly here, which bypasses
+    # `_quantize_triton_req` and therefore the FP8 capability check it performs.
+    # The FP8 kernel casts through `tl.float8e4nv` and fails to compile below
+    # SM90, so skip those configs rather than let the run die on them.
+    fp8_ok = _is_fp8_supported(torch.device(device))
+    if not fp8_ok:
+        print(
+            f"Skipping FP8 configs: {torch.cuda.get_device_name(device)} is "
+            f"SM{''.join(map(str, torch.cuda.get_device_capability(device)))}, "
+            "the Triton FP8 path requires SM90+"
+        )
+
     for quant_type, num_bits in configs:
+        if quant_type == QuantizationType.FLOAT and num_bits == 8 and not fp8_ok:
+            continue
         for rows, cols in sizes:
             result = run_config(quant_type, num_bits, rows, cols)
             results.append(result)
