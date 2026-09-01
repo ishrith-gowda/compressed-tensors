@@ -314,8 +314,13 @@ def _quantize_kernel(
     elif quant_type == QUANT_TYPE_FLOAT:
         output = tl.clamp(output, q_min, q_max)
         if num_bits == 4:
+            # `_round_to_fp4` compares against fixed thresholds and is dtype
+            # agnostic, so it must see the value at its original precision.
+            # Narrowing to bfloat16 first moves inputs that sit just above a
+            # rounding threshold back onto it, and they then round the wrong
+            # way. `_cast_to_fp4_kernel` already calls it without a cast.
             orig_dtype = output.dtype
-            output = _round_to_fp4(output.to(tl.bfloat16)).to(orig_dtype)
+            output = _round_to_fp4(output).to(orig_dtype)
         elif num_bits == 8:
             output = output.to(tl.float8e4nv).to(output.dtype)
 

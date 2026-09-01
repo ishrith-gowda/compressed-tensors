@@ -16,6 +16,7 @@ from compressed_tensors.quantization.lifecycle.forward_helpers import (
     _is_fp8_supported,
     _quantize,
     _quantize_dequantize,
+    _quantize_triton,
 )
 from compressed_tensors.quantization.lifecycle.initialize import (
     initialize_module_for_quantization,
@@ -1140,3 +1141,46 @@ def test_calculate_range_memoized_on_field_values():
     q_min_8, q_max_8 = calculate_range(QuantizationArgs(num_bits=8, type="int"), device)
     assert q_min_8.item() == -128.0
     assert q_max_8.item() == 127.0
+
+
+# FP4 E2M1 representable magnitudes are 0, .5, 1, 1.5, 2, 3, 4, 6, so the
+# rounding thresholds sit at .25, .75, 1.25, 1.75, 2.5, 3.5 and 5. A value a
+# hair above a threshold must round away from zero.
+FP4_JUST_ABOVE_THRESHOLD = [0.2501, 0.7501, 1.2501, 1.7501, 2.5001, 3.5001, 5.0011]
+
+
+@requires_gpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_quantize_triton_fp4_does_not_narrow_before_rounding(dtype):
+    """The Triton FP4 path must round at the input's own precision.
+
+    Casting to bfloat16 before picking a bucket pulls values that sit just
+    above a rounding threshold back onto it, and they then round toward zero
+    instead of away from it. In float32 that is a full FP4 step of error.
+    """
+    device = torch.device("cuda")
+    args = QuantizationArgs(
+        num_bits=4,
+        type=QuantizationType.FLOAT,
+        symmetric=True,
+        strategy=QuantizationStrategy.TENSOR,
+    )
+    q_min, q_max = calculate_range(args, device)
+    scale = torch.tensor(1.0, device=device, dtype=dtype)
+
+    values = FP4_JUST_ABOVE_THRESHOLD + [-v for v in FP4_JUST_ABOVE_THRESHOLD]
+    x = torch.tensor(values, device=device, dtype=dtype).reshape(1, -1)
+
+    triton_out = _quantize_triton(x, scale, None, q_min, q_max, args)
+    eager_out = _quantize(
+        x=x,
+        scale=scale,
+        zero_point=None,
+        q_min=q_min,
+        q_max=q_max,
+        args=args,
+    )
+    assert torch.equal(triton_out, eager_out), (
+        f"Triton and eager FP4 rounding disagree for {dtype}: "
+        f"{triton_out.tolist()} vs {eager_out.tolist()}"
+    )
